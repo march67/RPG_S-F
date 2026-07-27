@@ -1,0 +1,139 @@
+trigger:
+  branches:
+    include:
+      - main
+      - dev
+      - feature/*
+      - fix/*
+      - hotfix/*
+      - release/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  buildConfiguration: 'Release'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_NOLOGO: 'true'
+
+stages:
+  - stage: BranchGuard
+    displayName: 'Branch Policy Guard'
+    condition: |
+      and(
+        eq(variables['Build.Reason'], 'PullRequest'),
+        eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/main')
+      )
+    jobs:
+      - job: ValidateSourceBranch
+        displayName: 'Validate source branch for main'
+        steps:
+          - checkout: none
+          - script: |
+              SOURCE="$(System.PullRequest.SourceBranch)"
+              echo "Source branch: $SOURCE"
+              echo "Target branch: $(System.PullRequest.TargetBranch)"
+
+              if [[ "$SOURCE" == refs/heads/dev || "$SOURCE" == refs/heads/hotfix/* || "$SOURCE" == refs/heads/release/* ]]; then
+                echo "Source branch '$SOURCE' is allowed to merge into main."
+              else
+                echo "##vso[task.logissue type=error]Only dev, hotfix/*, and release/* branches can be merged into main."
+                echo "##vso[task.logissue type=error]Source branch '$SOURCE' is not allowed. feature/* branches must target dev, not main."
+                exit 1
+              fi
+            displayName: 'Enforce Conventional Branch policy'
+
+  - stage: CI
+    displayName: 'Build & Test'
+    dependsOn: BranchGuard
+    condition: |
+      and(
+        not(failed('BranchGuard')),
+        not(canceled())
+      )
+    jobs:
+      - job: BuildAndTest
+        displayName: 'Build & Test'
+        timeoutInMinutes: 15
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET 10 SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '10.x'
+              includePreviewVersions: true
+
+          - script: dotnet restore BackM2I.sln
+            displayName: 'Restore NuGet packages'
+
+          - script: dotnet build BackM2I.sln --configuration $(buildConfiguration) --no-restore
+            displayName: 'Build solution'
+
+          - script: dotnet test BackM2I.sln --configuration $(buildConfiguration) --no-build --logger trx --results-directory $(Agent.TempDirectory)/TestResults
+            displayName: 'Run tests'
+
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '$(Agent.TempDirectory)/TestResults/**/*.trx'
+              mergeTestResults: true
+              testRunTitle: 'BackM2I Tests'
+              failTaskOnMissingResultsFile: false
+
+  # CD stage — deploys to the VPS when code lands on the dev branch.
+  #
+  # Prerequisites:
+  #   1. Upload SSH private key as secure file 'vps_deploy_key' in Pipelines > Library > Secure files
+  #   2. Create pipeline variable VPS_PUBLIC_KEY with the matching public key
+  #   3. Ensure the repo is cloned on the VPS at /opt/backm2i with a .env file
+  - stage: DeployDev
+    displayName: 'Deploy to Dev VPS'
+    dependsOn: CI
+    condition: and(succeeded('CI'), eq(variables['Build.SourceBranch'], 'refs/heads/dev'))
+    variables:
+      VPS_HOST: '162.19.226.160'
+      VPS_USER: 'ubuntu'
+      DEPLOY_PATH: '/opt/backm2i'
+    jobs:
+      - job: DeployToVps
+        displayName: 'SSH Deploy to VPS'
+        steps:
+          - task: DownloadSecureFile@1
+            name: sshKey
+            displayName: 'Download SSH private key'
+            inputs:
+              secureFile: 'vps_deploy_key'
+
+          - script: |
+              mkdir -p ~/.ssh
+              cp $(sshKey.secureFilePath) ~/.ssh/id_deploy
+              chmod 600 ~/.ssh/id_deploy
+              ssh-keyscan -H $(VPS_HOST) >> ~/.ssh/known_hosts
+            displayName: 'Install SSH key'
+
+          - script: |
+              ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=no $(VPS_USER)@$(VPS_HOST) bash -s << 'EOF'
+                set -e
+                cd $(DEPLOY_PATH)
+                git pull origin dev
+                docker builder prune -af
+                docker compose down
+                docker compose up -d --build --wait || {
+                  echo "=== docker compose up failed — container states + logs ==="
+                  docker compose ps
+                  docker compose logs --tail=200 backbase-api
+                  docker compose logs --tail=50 backbase-db
+                  exit 1
+                }
+              EOF
+            displayName: 'Deploy via SSH'
+
+          - script: |
+              curl --fail --show-error --silent http://$(VPS_HOST):8080/health || {
+                echo "=== health check failed — container states + logs ==="
+                ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=no $(VPS_USER)@$(VPS_HOST) "cd $(DEPLOY_PATH) && docker compose ps && docker compose logs --tail=200 backbase-api && docker compose logs --tail=50 backbase-db"
+                exit 1
+              }
+            displayName: 'Health check'
